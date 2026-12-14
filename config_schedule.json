@@ -1,0 +1,8 @@
+{
+  "timezone": "UTC",
+  "snapshot_window_start": "00:00",
+  "snapshot_window_end": "23:00",
+  "payment_deadline": "00:00",
+  "daily_reward": "69000",
+  "max_snapshot_delay_seconds": 82800
+}

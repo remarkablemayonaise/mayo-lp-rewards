@@ -1,2 +1,26 @@
+# Secrets
 .env
-/node_modules
+secret/
+*.secret
+*.key
+*.pem
+
+# Runtime state
+state/
+snapshots/
+payments/
+
+# Generated allocations / transaction artifacts
+allocations/*.json
+allocations/*.xdr
+
+# Dependencies
+node_modules/
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Logs / local runtime files
+*.log
