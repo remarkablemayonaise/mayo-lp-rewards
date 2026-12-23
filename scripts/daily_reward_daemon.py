@@ -83,6 +83,92 @@ def create_daily_schedule(day, config):
     return state
 
 
+def find_allocation_file(snapshot_file):
+    snapshot_path = Path(snapshot_file)
+    allocation_path = Path("allocations") / f"{snapshot_path.stem}_allocation.json"
+
+    if not allocation_path.exists():
+        raise RuntimeError(f"Allocation file not found: {allocation_path}")
+
+    return allocation_path
+
+
+def run_payment(day, state):
+    allocation_path = find_allocation_file(state["snapshot_file"])
+
+    print("\nPAYMENT STAGE")
+    print("=============")
+    print(f"Allocation: {allocation_path}")
+
+    allocation_hash = __import__("hashlib").sha256(
+        allocation_path.read_bytes()
+    ).hexdigest()
+
+    payment_record = Path("payments") / f"{allocation_hash}.json"
+
+    if payment_record.exists():
+        print("\nExisting payment record found.")
+        print("Executor will resume/reconcile from its recorded state.")
+    else:
+        print("\nClaiming payment guard...")
+        result = run_command([
+            "node",
+            "scripts/check_payment_guard.js",
+            str(allocation_path),
+        ])
+
+        if result.returncode != 0:
+            raise RuntimeError("Payment guard failed")
+
+    print("\nExecuting payment...")
+    result = run_command([
+        "node",
+        "scripts/payment_executor.js",
+        str(allocation_path),
+        "--execute",
+    ])
+
+    if result.returncode != 0:
+        raise RuntimeError(
+            "Payment executor failed; daily state remains ALLOCATION_READY"
+        )
+
+    payment_hash = None
+    payment_ledger = None
+
+    if not payment_record.exists():
+        raise RuntimeError("Payment executor succeeded but payment record is missing")
+
+    with payment_record.open("r", encoding="utf-8") as f:
+        record = json.load(f)
+
+    if record.get("status") != "SUBMITTED":
+        raise RuntimeError(
+            f"Payment executor returned successfully but payment record status is "
+            f"{record.get('status')}"
+        )
+
+    payment_hash = record.get("transaction_hash")
+    payment_ledger = record.get("ledger")
+
+    if not payment_hash or not payment_ledger:
+        raise RuntimeError(
+            "Submitted payment record is missing transaction hash or ledger"
+        )
+
+    state["status"] = "COMPLETE"
+    state["completed_at"] = utc_now().isoformat()
+    state["transaction_hash"] = payment_hash
+    state["ledger"] = payment_ledger
+
+    save_state(day, state)
+
+    print("\nPAYMENT COMPLETE")
+    print("================")
+    print("Transaction:", payment_hash)
+    print("Ledger:", payment_ledger)
+
+
 def run_snapshot_and_allocation(day, state):
     print("\nSNAPSHOT WINDOW REACHED")
     print("=======================")
@@ -134,7 +220,6 @@ def run_snapshot_and_allocation(day, state):
     print("\nALLOCATION READY")
     print("================")
     print("69,000 MayoCoin calculated.")
-    print("Payment stage deliberately disabled in this dry-run daemon.")
 
 
 def run():
@@ -143,8 +228,8 @@ def run():
 
     print("MAYOCOIN DAILY REWARD DAEMON")
     print("============================")
-    print("Mode: DRY RUN")
-    print("Payment submission: DISABLED")
+    print("Mode: LIVE")
+    print("Payment submission: ENABLED")
 
     while True:
         now = utc_now()
@@ -178,10 +263,23 @@ def run():
 
         elif status == "ALLOCATION_READY":
             print(f"\n{today}: allocation ready.")
-            print("Waiting for midnight UTC payment boundary...")
 
-        elif status == "PAID":
-            print(f"\n{today}: already paid.")
+            try:
+                run_payment(today, state)
+            except Exception as exc:
+                print(f"\nPAYMENT RUN FAILED: {exc}")
+                print("Daily state remains ALLOCATION_READY.")
+                print("Daemon will stop this cycle to avoid blind retry.")
+
+                while True:
+                    time.sleep(3600)
+
+        elif status == "COMPLETE":
+            print(f"\n{today}: payment already complete.")
+            if state.get("transaction_hash"):
+                print("Transaction:", state["transaction_hash"])
+            if state.get("ledger"):
+                print("Ledger:", state["ledger"])
 
         # Wait for the next UTC midnight.
         next_midnight = datetime.combine(
