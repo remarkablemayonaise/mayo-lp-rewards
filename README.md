@@ -2,26 +2,30 @@
 
 Daily MayoCoin (MAYO) rewards for liquidity providers on the Stellar network.
 
-This project calculates and prepares a daily reward allocation for eligible liquidity-pool participants.
+This project calculates and submits a daily reward allocation for eligible liquidity-pool participants.
 
-## Important: current operating mode
+## Current operating mode
 
-**Payment submission is currently DISABLED.**
+**LIVE PAYMENT MODE**
 
-The daemon currently runs in **DRY RUN** mode.
+The daily daemon is configured to submit the calculated allocation to the Stellar network after the payment safeguards pass.
 
-It can:
+The daemon can:
 
 - take the daily liquidity-pool snapshot;
 - calculate eligible holders and their allocations;
 - apply the configured blacklist;
 - generate the payment allocation;
-- perform payment-safety checks;
-- record the resulting state.
+- run payment preflight and safety checks;
+- build and sign the Stellar transaction;
+- submit the transaction to Horizon;
+- verify the submitted transaction;
+- record the transaction hash and ledger;
+- prevent duplicate submission of an already-recorded payment.
 
-It does **not** currently submit payments to the Stellar network.
+The payment executor is deliberately conservative. It verifies the exact allocation and transaction before submission and checks Horizon for the exact transaction before attempting to submit it.
 
-Do not enable payment submission without first reviewing the allocation and payment safeguards.
+If a payment submission is ambiguous or cannot be safely verified, the daemon does **not** blindly retry the payment.
 
 ---
 
@@ -113,6 +117,7 @@ Important directories include:
 state/
 snapshots/
 payments/
+allocations/
 ```
 
 These are intentionally ignored by Git.
@@ -138,14 +143,58 @@ Apply blacklist / eligibility rules
      ↓
 Run payment safeguards
      ↓
-Allocation ready
+Build transaction
      ↓
-[PAYMENT SUBMISSION CURRENTLY DISABLED]
+Sign transaction
+     ↓
+Check Horizon for existing transaction
+     ↓
+Submit payment
+     ↓
+Verify transaction on Horizon
+     ↓
+Record transaction hash and ledger
+     ↓
+Mark daily cycle COMPLETE
      ↓
 Wait for next UTC day
 ```
 
 The daemon is intended to remain running continuously.
+
+A completed daily cycle is recorded in the state directory so that restarting the daemon does not cause the completed payment to be submitted again.
+
+---
+
+## Payment executor
+
+Live payment execution is handled by:
+
+```text
+scripts/payment_executor.js
+```
+
+The executor supports two modes.
+
+### Check only
+
+```bash
+node scripts/payment_executor.js <allocation-file> --check-only
+```
+
+Check-only mode verifies the recorded payment against Horizon without reading the wallet secret or submitting a transaction.
+
+### Execute
+
+```bash
+node scripts/payment_executor.js <allocation-file> --execute
+```
+
+Execute mode performs the complete guarded payment workflow.
+
+For an already-submitted payment, the executor verifies the existing transaction and does **not** submit another transaction.
+
+The executor uses the allocation's SHA-256 hash as part of the payment record identity. This ties the payment record to the exact allocation that was approved for payment.
 
 ---
 
@@ -207,11 +256,11 @@ journalctl -u mayocoin-rewards.service -f
 
 The previous reward mechanism used a systemd timer.
 
-That timer has been disabled.
+That timer is **not the mechanism responsible for the daily reward cycle**.
 
-The current daemon replaces the old scheduled process.
+The current daemon is designed to remain running continuously and manage the daily schedule itself.
 
-Do not re-enable the old timer without first checking the current daemon configuration, otherwise two reward processes could potentially operate at the same time.
+Do not enable an additional reward process or timer without first checking the current daemon configuration, otherwise two reward processes could potentially operate at the same time.
 
 ---
 
@@ -219,167 +268,50 @@ Do not re-enable the old timer without first checking the current daemon configu
 
 The project includes safeguards intended to prevent accidental or duplicate payments.
 
-The payment guard can atomically claim a payment record so that the same payment is not accidentally processed twice.
+The payment guard atomically claims a payment record so that the same allocation cannot be independently claimed by two payment processes.
 
-However:
+Before a live payment is submitted, the executor verifies:
 
-**A safety check is not a substitute for reviewing an allocation before enabling real payments.**
-
-Before payment submission is ever enabled, verify at minimum:
-
-- snapshot date/time;
-- number of eligible recipients;
+- allocation status;
+- allocation hash;
+- snapshot ledger;
+- liquidity-pool ID;
+- recipient count;
 - total allocation;
-- individual allocations;
-- blacklist;
-- destination addresses;
-- payment asset and issuer;
-- distributor/reward account;
-- Stellar network;
-- transaction/XDR contents;
-- payment deadline.
+- payout wallet;
+- MayoCoin asset and issuer;
+- wallet balances;
+- transaction memo;
+- transaction source account;
+- transaction operation count.
+
+After submission, the transaction is queried on Horizon and must be confirmed successful before the daily state is marked `COMPLETE`.
+
+If a submission fails in a way that leaves its outcome uncertain, the executor checks Horizon for the exact transaction rather than blindly creating and submitting another transaction.
 
 ---
 
-## Dry-run philosophy
+## Payment records
 
-The project deliberately separates:
-
-1. snapshot generation;
-2. allocation calculation;
-3. payment validation;
-4. payment submission.
-
-This makes it possible to test the first three stages without risking real payments.
-
-The current production configuration stops before step 4.
-
----
-
-## Checking today's state
-
-The current daily state is recorded under:
+Each allocation has a corresponding payment record under:
 
 ```text
-state/
+payments/
 ```
 
-A typical state record contains information such as:
+Payment records track the payment state, including:
 
 ```text
-utc_day
-snapshot_time
-status
-created_at
-snapshot_file
-allocation_ready_at
+CLAIMED
+READY_TO_SUBMIT
+SUBMITTED
 ```
 
-An `ALLOCATION_READY` state means the allocation has been generated and is ready for review.
+A successfully submitted payment records its:
 
-It does **not** mean payments have been sent.
+- transaction hash;
+- Stellar ledger;
+- submission time;
+- allocation hash.
 
----
-
-## Generated files
-
-Generated allocations, XDR files, snapshots and payment records are deliberately excluded from Git.
-
-This keeps the repository focused on:
-
-- source code;
-- configuration templates;
-- safety logic;
-- documentation.
-
-Operational history remains on the server.
-
----
-
-## Git safety
-
-Before committing changes:
-
-```bash
-git status
-```
-
-Check that secrets and runtime data are not tracked:
-
-```bash
-git ls-files .env .env.* data state snapshots payments allocations node_modules
-```
-
-Only deliberately public configuration/templates should appear.
-
-Never commit:
-
-- Stellar secret keys;
-- `.env` files containing credentials;
-- generated payment files containing sensitive operational information;
-- runtime state;
-- `node_modules`.
-
----
-
-## Updating the daemon
-
-After pulling a deliberate code update:
-
-```bash
-git pull
-```
-
-Then review the changes before restarting the service.
-
-If dependencies changed:
-
-```bash
-npm install
-```
-
-Restart only after checking the configuration:
-
-```bash
-sudo systemctl restart mayocoin-rewards.service
-```
-
-Then verify:
-
-```bash
-sudo systemctl status mayocoin-rewards.service
-```
-
----
-
-## Emergency stop
-
-If anything looks wrong, stop the daemon:
-
-```bash
-sudo systemctl stop mayocoin-rewards.service
-```
-
-The old timer should remain disabled.
-
-If payment submission is ever enabled in the future, stopping the daemon should be the first response to an unexpected allocation or payment condition.
-
----
-
-## Repository
-
-This is the maintained MayoCoin rewards daemon repository:
-
-`remarkablemayonaise/mayo-lp-rewards`
-
-The original project history/remote is retained locally as `old-origin` where applicable.
-
----
-
-## Operational principle
-
-**Calculate first. Review second. Pay last.**
-
-The system should never depend on a single automated step being trusted blindly.
-
-The random daily snapshot is intentional, payment submission is separately controlled, and generated operational data is kept outside the source repository.
+These records are runtime data and are intentionally excluded from Git.
